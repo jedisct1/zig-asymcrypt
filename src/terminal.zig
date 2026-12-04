@@ -1,5 +1,8 @@
-const std = @import("std");
+//! Hides passwords while they are being typed.
+
 const builtin = @import("builtin");
+
+const std = @import("std");
 const posix = std.posix;
 
 const can_hide_input = builtin.os.tag != .windows and builtin.os.tag != .wasi;

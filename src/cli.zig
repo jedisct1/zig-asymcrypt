@@ -1,4 +1,8 @@
+//! Command-line argument parsing.
+
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const clap = @import("clap");
 const format = @import("format.zig");
 
@@ -16,7 +20,7 @@ pub const EncryptArgs = struct {
     key_file: []const u8,
     input: ?[]const u8 = null,
     output: ?[]const u8 = null,
-    chunk_size: u32 = format.DEFAULT_CHUNK_SIZE,
+    chunk_size: u32 = format.default_chunk_size,
     force: bool = false,
     insecure_perms: bool = false,
 };
@@ -40,13 +44,13 @@ pub const ParseError = error{
     NoSubcommand,
     UnknownSubcommand,
     MissingRequiredArgument,
-    KeyfilePasswordConflict,
+    KeyFilePasswordConflict,
     InvalidChunkSize,
     NameNotPartOfEnum,
-} || clap.streaming.Error || std.mem.Allocator.Error || std.fmt.ParseIntError;
+} || clap.streaming.Error || Allocator.Error || std.fmt.ParseIntError;
 
 pub fn validateChunkSize(n: u32) !void {
-    if (n == 0 or n > format.MAX_CHUNK_SIZE) return error.InvalidChunkSize;
+    if (n == 0 or n > format.max_chunk_size) return error.InvalidChunkSize;
 }
 
 const Subcommand = enum { init, encrypt, decrypt };
@@ -96,7 +100,7 @@ const value_parsers = .{
     .U32 = clap.parsers.int(u32, 10),
 };
 
-pub fn parseFromIterator(gpa: std.mem.Allocator, iter: anytype) ParseError!Command {
+pub fn parseFromIterator(gpa: Allocator, iter: anytype) ParseError!Command {
     var main_res = clap.parseEx(clap.Help, &main_params, main_parsers, iter, .{
         .allocator = gpa,
         .terminating_positional = 0,
@@ -106,16 +110,18 @@ pub fn parseFromIterator(gpa: std.mem.Allocator, iter: anytype) ParseError!Comma
     };
     defer main_res.deinit();
 
-    const sub = main_res.positionals[0] orelse return error.NoSubcommand;
-    return switch (sub) {
+    const subcommand = main_res.positionals[0] orelse return error.NoSubcommand;
+    return switch (subcommand) {
         .init => .{ .init = try parseInit(gpa, iter) },
         .encrypt => .{ .encrypt = try parseEncrypt(gpa, iter) },
         .decrypt => .{ .decrypt = try parseDecrypt(gpa, iter) },
     };
 }
 
-fn parseInit(gpa: std.mem.Allocator, iter: anytype) ParseError!InitArgs {
-    var res = try clap.parseEx(clap.Help, &init_params, value_parsers, iter, .{ .allocator = gpa });
+fn parseInit(gpa: Allocator, iter: anytype) ParseError!InitArgs {
+    var res = try clap.parseEx(clap.Help, &init_params, value_parsers, iter, .{
+        .allocator = gpa,
+    });
     defer res.deinit();
     const out = res.args.out orelse return error.MissingRequiredArgument;
     return .{
@@ -129,26 +135,30 @@ fn parseInit(gpa: std.mem.Allocator, iter: anytype) ParseError!InitArgs {
     };
 }
 
-fn parseEncrypt(gpa: std.mem.Allocator, iter: anytype) ParseError!EncryptArgs {
-    var res = try clap.parseEx(clap.Help, &encrypt_params, value_parsers, iter, .{ .allocator = gpa });
+fn parseEncrypt(gpa: Allocator, iter: anytype) ParseError!EncryptArgs {
+    var res = try clap.parseEx(clap.Help, &encrypt_params, value_parsers, iter, .{
+        .allocator = gpa,
+    });
     defer res.deinit();
     const key_file = res.args.@"key-file" orelse return error.MissingRequiredArgument;
     return .{
         .key_file = key_file,
         .input = res.args.input,
         .output = res.args.output,
-        .chunk_size = res.args.@"chunk-size" orelse format.DEFAULT_CHUNK_SIZE,
+        .chunk_size = res.args.@"chunk-size" orelse format.default_chunk_size,
         .force = res.args.force != 0,
         .insecure_perms = res.args.@"insecure-perms" != 0,
     };
 }
 
-fn parseDecrypt(gpa: std.mem.Allocator, iter: anytype) ParseError!DecryptArgs {
-    var res = try clap.parseEx(clap.Help, &decrypt_params, value_parsers, iter, .{ .allocator = gpa });
+fn parseDecrypt(gpa: Allocator, iter: anytype) ParseError!DecryptArgs {
+    var res = try clap.parseEx(clap.Help, &decrypt_params, value_parsers, iter, .{
+        .allocator = gpa,
+    });
     defer res.deinit();
     const key_file = res.args.@"key-file";
     const password = res.args.password != 0;
-    if (password and key_file != null) return error.KeyfilePasswordConflict;
+    if (password and key_file != null) return error.KeyFilePasswordConflict;
     return .{
         .key_file = key_file,
         .password = password,
@@ -159,59 +169,62 @@ fn parseDecrypt(gpa: std.mem.Allocator, iter: anytype) ParseError!DecryptArgs {
     };
 }
 
-pub fn parseSlice(gpa: std.mem.Allocator, args: []const []const u8) ParseError!Command {
+pub fn parseSlice(gpa: Allocator, args: []const []const u8) ParseError!Command {
     if (args.len < 2) return error.NoSubcommand;
     var iter: clap.args.SliceIterator = .{ .args = args[1..] };
     return parseFromIterator(gpa, &iter);
 }
-
-const testing = std.testing;
 
 fn parseTest(args: []const []const u8) ParseError!Command {
     return parseSlice(testing.allocator, args);
 }
 
 test "init parses with both paths" {
-    const cmd = try parseTest(&.{ "asymcrypt", "init", "-o", "k", "-r", "r" });
-    try testing.expect(cmd == .init);
-    try testing.expectEqualStrings("k", cmd.init.out);
-    try testing.expectEqualStrings("r", cmd.init.recovery_out.?);
-    try testing.expect(!cmd.init.password);
-    try testing.expect(!cmd.init.hex);
+    const command = try parseTest(&.{ "asymcrypt", "init", "-o", "k", "-r", "r" });
+    try testing.expect(command == .init);
+    try testing.expectEqualStrings("k", command.init.out);
+    try testing.expectEqualStrings("r", command.init.recovery_out.?);
+    try testing.expect(!command.init.password);
+    try testing.expect(!command.init.hex);
 }
 
 test "init parses without recovery_out at parse layer" {
-    const cmd = try parseTest(&.{ "asymcrypt", "init", "-o", "k" });
-    try testing.expect(cmd.init.recovery_out == null);
-    try testing.expect(!cmd.init.password);
+    const command = try parseTest(&.{ "asymcrypt", "init", "-o", "k" });
+    try testing.expect(command.init.recovery_out == null);
+    try testing.expect(!command.init.password);
 }
 
 test "init password mode" {
-    const cmd = try parseTest(&.{ "asymcrypt", "init", "--password", "-o", "k" });
-    try testing.expect(cmd.init.password);
-    try testing.expect(cmd.init.recovery_out == null);
+    const command = try parseTest(&.{ "asymcrypt", "init", "--password", "-o", "k" });
+    try testing.expect(command.init.password);
+    try testing.expect(command.init.recovery_out == null);
 }
 
 test "init argon2-mem with password parses" {
-    const cmd = try parseTest(&.{ "asymcrypt", "init", "--argon2-mem", "65536", "--password", "-o", "k" });
-    try testing.expect(cmd.init.password);
-    try testing.expectEqual(@as(?u32, 65536), cmd.init.argon2_mem);
+    const command = try parseTest(&.{
+        "asymcrypt", "init", "--argon2-mem", "65536", "--password", "-o", "k",
+    });
+    try testing.expect(command.init.password);
+    try testing.expectEqual(65536, command.init.argon2_mem);
 }
 
 test "init hex works in both modes" {
     {
-        const cmd = try parseTest(&.{ "asymcrypt", "init", "--hex", "-o", "k", "-r", "r" });
-        try testing.expect(cmd.init.hex);
+        const command = try parseTest(&.{ "asymcrypt", "init", "--hex", "-o", "k", "-r", "r" });
+        try testing.expect(command.init.hex);
     }
     {
-        const cmd = try parseTest(&.{ "asymcrypt", "init", "--password", "--hex", "-o", "k" });
-        try testing.expect(cmd.init.password);
-        try testing.expect(cmd.init.hex);
+        const command = try parseTest(&.{ "asymcrypt", "init", "--password", "--hex", "-o", "k" });
+        try testing.expect(command.init.password);
+        try testing.expect(command.init.hex);
     }
 }
 
 test "old key-file flag for init is rejected" {
-    try testing.expectError(error.InvalidArgument, parseTest(&.{ "asymcrypt", "init", "--key-file", "k" }));
+    try testing.expectError(
+        error.InvalidArgument,
+        parseTest(&.{ "asymcrypt", "init", "--key-file", "k" }),
+    );
 }
 
 test "missing subcommand" {
@@ -223,9 +236,15 @@ test "init missing -o" {
 }
 
 test "keygen subcommand is gone" {
-    try testing.expectError(error.UnknownSubcommand, parseTest(&.{ "asymcrypt", "keygen", "--out", "k" }));
+    try testing.expectError(
+        error.UnknownSubcommand,
+        parseTest(&.{ "asymcrypt", "keygen", "--out", "k" }),
+    );
 }
 
 test "decrypt password and key-file conflict" {
-    try testing.expectError(error.KeyfilePasswordConflict, parseTest(&.{ "asymcrypt", "decrypt", "--password", "-k", "r" }));
+    try testing.expectError(
+        error.KeyFilePasswordConflict,
+        parseTest(&.{ "asymcrypt", "decrypt", "--password", "-k", "r" }),
+    );
 }

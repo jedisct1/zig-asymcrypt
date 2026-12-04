@@ -1,132 +1,137 @@
+//! The `init`, `encrypt` and `decrypt` commands.
+
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Environ = std.process.Environ;
+const Io = std.Io;
+const secureZero = std.crypto.secureZero;
 const cli = @import("cli.zig");
 const crypto = @import("crypto.zig");
 const format = @import("format.zig");
-const io_mod = @import("io.zig");
-const key_mod = @import("key.zig");
-const password_mod = @import("password.zig");
+const key = @import("key.zig");
+const password = @import("password.zig");
+const Input = @import("io.zig").Input;
+const Output = @import("io.zig").Output;
 
-const InitArgs = cli.InitArgs;
-const EncryptArgs = cli.EncryptArgs;
-const DecryptArgs = cli.DecryptArgs;
-
-pub fn runInit(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    environ: std.process.Environ,
-    args: InitArgs,
-) !void {
+pub fn runInit(gpa: Allocator, io: Io, environ: Environ, args: cli.InitArgs) !void {
     if (args.password and args.recovery_out != null) return error.RecoveryOutWithPassword;
     if (!args.password and args.recovery_out == null) return error.RecoveryOutRequired;
-    if (!args.password and (args.argon2_mem != null or args.argon2_iters != null or args.argon2_lanes != null))
+    if (!args.password and
+        (args.argon2_mem != null or args.argon2_iters != null or args.argon2_lanes != null))
         return error.Argon2FlagsRequirePassword;
 
-    const file_format: key_mod.KeyFileFormat = if (args.hex) .hex else .raw;
+    const encoding: key.Encoding = if (args.hex) .hex else .raw;
 
-    try validateInitPath(io, args.out);
-    if (args.recovery_out) |rp| {
-        try validateInitPath(io, rp);
-        if (try pathsEqual(args.out, rp)) return error.SamePathForCurrentAndRecovery;
+    try checkParentDir(io, args.out);
+    if (args.recovery_out) |recovery_out| {
+        try checkParentDir(io, recovery_out);
+        if (try pathsEqual(args.out, recovery_out)) return error.SamePathForCurrentAndRecovery;
     }
 
-    const kp = try crypto.kemGenerate(io);
-    var seed: crypto.DecapsulationSeed = kp[0];
-    defer std.crypto.secureZero(u8, &seed);
-    const ek_bytes: crypto.EncapsulationKey = kp[1];
+    const key_pair: crypto.Kem.KeyPair = try .generate(io);
+    const ek = key_pair.public_key.toBytes();
+    var seed = key_pair.secret_key.toBytes();
+    defer secureZero(u8, &seed);
 
+    var device_buf: [key.max_encoded_length]u8 = undefined;
     if (args.password) {
-        const params = try password_mod.resolveArgon2Params(args.argon2_mem, args.argon2_iters, args.argon2_lanes);
-        const meta: format.Argon2Meta = .{
-            .salt = try password_mod.randomSalt(io),
-            .mem_kib = params[0],
-            .iterations = params[1],
-            .parallelism = params[2],
+        defer secureZero(u8, &device_buf);
+        const params = try password.resolveParams(
+            args.argon2_mem,
+            args.argon2_iters,
+            args.argon2_lanes,
+        );
+        var meta: format.Argon2Meta = .{
+            .salt = undefined,
+            .mem_kib = params.m,
+            .iterations = params.t,
+            .parallelism = params.p,
         };
+        try io.randomSecure(&meta.salt);
 
-        const pw = try password_mod.readPassword(gpa, io, environ, "Password: ", true, .stdin);
+        const pw = try password.read(gpa, io, environ, .{ .confirm = true });
         defer {
-            std.crypto.secureZero(u8, pw);
+            secureZero(u8, pw);
             gpa.free(pw);
         }
-        var argon2_key = try password_mod.deriveKeyFromPassword(gpa, io, pw, &meta);
-        defer std.crypto.secureZero(u8, &argon2_key);
+        var argon2_key = try password.deriveKey(gpa, io, pw, &meta);
+        defer secureZero(u8, &argon2_key);
 
-        const wrapped = crypto.wrapDkSeed(&argon2_key, &seed);
-        std.crypto.secureZero(u8, &seed);
-
+        const wrapped = crypto.wrapSeed(&argon2_key, &seed);
         const blob: format.PasswordBlob = .{
-            .encrypted_seed = wrapped[0],
-            .seed_tag = wrapped[1],
+            .encrypted_seed = wrapped.encrypted_seed,
+            .seed_tag = wrapped.tag,
             .argon2 = meta,
         };
-        const blob_bytes = blob.encode();
-
-        var enc_buf: [key_mod.MAX_ENCODED_KEY_FILE_LEN]u8 = undefined;
-        defer std.crypto.secureZero(u8, &enc_buf);
-        const file_bytes = key_mod.encodeCompositeFile(&enc_buf, &ek_bytes, &blob_bytes, file_format);
-        try key_mod.writeKeyFileDurable(io, args.out, file_bytes, 0o600, false);
+        const device_bytes = key.encodeComposite(&device_buf, &ek, &blob.toBytes(), encoding);
+        try key.writeFile(io, args.out, device_bytes, 0o600, false);
     } else {
-        var recovery_persisted: ?[]const u8 = null;
-        if (args.recovery_out) |rp| {
-            var enc_buf: [key_mod.MAX_ENCODED_KEY_FILE_LEN]u8 = undefined;
-            defer std.crypto.secureZero(u8, &enc_buf);
-            const recovery_bytes = key_mod.encodeDkSeedFile(&enc_buf, &seed, file_format);
-            try key_mod.writeKeyFileDurable(io, rp, recovery_bytes, 0o600, false);
-            recovery_persisted = rp;
-        }
+        const recovery_out = args.recovery_out.?;
+        var recovery_buf: [key.max_encoded_length]u8 = undefined;
+        defer secureZero(u8, &recovery_buf);
+        const recovery_bytes = key.encodeDecapsulationSeed(&recovery_buf, &seed, encoding);
+        try key.writeFile(io, recovery_out, recovery_bytes, 0o600, false);
+        errdefer Io.Dir.cwd().deleteFile(io, recovery_out) catch {};
 
-        var enc_buf: [key_mod.MAX_ENCODED_KEY_FILE_LEN]u8 = undefined;
-        const ek_file_bytes = key_mod.encodeEkFile(&enc_buf, &ek_bytes, file_format);
-        key_mod.writeKeyFileDurable(io, args.out, ek_file_bytes, 0o644, false) catch |err| {
-            if (recovery_persisted) |rp| {
-                std.Io.Dir.cwd().deleteFile(io, rp) catch {};
-            }
-            return err;
-        };
+        const device_bytes = key.encodeEncapsulationKey(&device_buf, &ek, encoding);
+        try key.writeFile(io, args.out, device_bytes, 0o644, false);
     }
 }
 
-fn validateInitPath(io: std.Io, path: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, key_mod.parentOrCwd(path), .{});
+fn checkParentDir(io: Io, path: []const u8) !void {
+    const dir = try Io.Dir.cwd().openDir(io, key.parentOrCwd(path), .{});
     dir.close(io);
 }
 
 fn pathsEqual(a: []const u8, b: []const u8) !bool {
-    var buf_a: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var buf_b: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var fba_a: std.heap.FixedBufferAllocator = .init(&buf_a);
-    var fba_b: std.heap.FixedBufferAllocator = .init(&buf_b);
-    const aa = try std.fs.path.resolve(fba_a.allocator(), &.{a});
-    const bb = try std.fs.path.resolve(fba_b.allocator(), &.{b});
-    return std.mem.eql(u8, aa, bb);
+    var a_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var b_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var a_fba: std.heap.FixedBufferAllocator = .init(&a_buf);
+    var b_fba: std.heap.FixedBufferAllocator = .init(&b_buf);
+    const a_resolved = try Io.Dir.path.resolve(a_fba.allocator(), &.{a});
+    const b_resolved = try Io.Dir.path.resolve(b_fba.allocator(), &.{b});
+    return std.mem.eql(u8, a_resolved, b_resolved);
 }
 
-pub fn runEncrypt(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    args: EncryptArgs,
-) !void {
+const ChunkCipher = struct {
+    key: *const crypto.CipherKey,
+    base_nonce: *const crypto.Nonce,
+    /// Starts with the encoded header.
+    ad_buf: *[format.max_chunk_ad_length]u8,
+    header_len: usize,
+    chunk_size: usize,
+
+    fn updateAd(self: ChunkCipher, chunk_index: u64, framing: format.ChunkFraming) []const u8 {
+        const trailer = self.ad_buf[self.header_len..][0..format.chunk_ad_trailer_length];
+        format.writeChunkAdTrailer(trailer, chunk_index, framing);
+        return self.ad_buf[0 .. self.header_len + format.chunk_ad_trailer_length];
+    }
+};
+
+pub fn runEncrypt(gpa: Allocator, io: Io, args: cli.EncryptArgs) !void {
     try cli.validateChunkSize(args.chunk_size);
 
-    const key_file = try key_mod.readKeyFile(io, args.key_file);
+    const key_file = try key.readFile(io, args.key_file);
 
-    const ek_bytes: crypto.EncapsulationKey, const password_blob: ?format.PasswordBlob = switch (key_file.key) {
-        .encapsulation_key => |ek| .{ ek.ek_bytes, null },
-        .composite => |c| blk: {
-            try key_mod.checkModePermissions(key_file.mode, args.insecure_perms);
-            break :blk .{ c.ek_bytes, try format.PasswordBlob.decode(&c.password_blob_bytes) };
+    var password_blob: ?format.PasswordBlob = null;
+    const ek = switch (key_file.key) {
+        .encapsulation_key => |parsed| parsed.ek,
+        .composite => |parsed| ek: {
+            try key.checkPermissions(key_file.mode, args.insecure_perms);
+            password_blob = try .fromBytes(&parsed.password_blob);
+            break :ek parsed.ek;
         },
-        .decapsulation_seed => return error.KeyfileIsDkSeed,
+        .decapsulation_seed => return error.KeyFileIsDkSeed,
     };
 
-    var input = try io_mod.Input.open(io, gpa, args.input);
-    defer input.close(io);
-    var output = try io_mod.Output.open(io, gpa, args.output, args.force);
-    defer output.deinit(io);
+    var input: Input = try .open(gpa, io, args.input);
+    defer input.deinit(gpa, io);
+    var output: Output = try .open(gpa, io, args.output, args.force);
+    defer output.deinit(gpa, io);
 
-    const encap = try crypto.kemEncapsulate(&ek_bytes, io);
-    var shared_secret: crypto.SharedSecret = encap[1];
-    defer std.crypto.secureZero(u8, &shared_secret);
+    const public_key: crypto.Kem.PublicKey = .fromBytes(&ek);
+    var encapsulated = try public_key.encaps(io);
+    defer secureZero(u8, &encapsulated.shared_secret);
 
     var file_nonce: crypto.FileNonce = undefined;
     try io.randomSecure(&file_nonce);
@@ -134,179 +139,176 @@ pub fn runEncrypt(
     const header: format.Header = .{
         .chunk_size = args.chunk_size,
         .file_nonce = file_nonce,
-        .kem_ciphertext = encap[0],
+        .kem_ciphertext = encapsulated.ciphertext,
         .password_blob = password_blob,
     };
 
-    var ad_buf: [format.MAX_CHUNK_AD_LEN]u8 = undefined;
-    const header_bytes = header.encode(ad_buf[0..format.MAX_HEADER_LEN]);
+    var ad_buf: [format.max_chunk_ad_length]u8 = undefined;
+    const header_bytes = header.encode(ad_buf[0..format.Header.max_encoded_length]);
     try output.writer().writeAll(header_bytes);
 
-    var file_secrets = crypto.deriveFileSecrets(&shared_secret, &file_nonce);
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&file_secrets));
-    const file_key: *crypto.CipherKey = &file_secrets[0];
-    const base_nonce: *crypto.Nonce = &file_secrets[1];
+    var secrets = crypto.deriveFileSecrets(&encapsulated.shared_secret, &file_nonce);
+    defer secureZero(u8, std.mem.asBytes(&secrets));
 
-    const ctx: ChunkContext = .{
-        .gpa = gpa,
-        .file_key = file_key,
-        .base_nonce = base_nonce,
+    const cipher: ChunkCipher = .{
+        .key = &secrets.key,
+        .base_nonce = &secrets.base_nonce,
         .ad_buf = &ad_buf,
         .header_len = header_bytes.len,
         .chunk_size = args.chunk_size,
     };
-    try encryptChunks(ctx, &input, &output);
+    try encryptChunks(gpa, cipher, input.reader(), output.writer());
 
     try output.commit(io);
 }
 
-const ChunkContext = struct {
-    gpa: std.mem.Allocator,
-    file_key: *const crypto.CipherKey,
-    base_nonce: *const crypto.Nonce,
-    ad_buf: *[format.MAX_CHUNK_AD_LEN]u8,
-    header_len: usize,
-    chunk_size: usize,
-
-    fn updateAd(self: ChunkContext, chunk_index: u64, plain_len: u32, flags: u8) []const u8 {
-        const trailer = self.ad_buf[self.header_len..][0..format.CHUNK_AD_TRAILER_LEN];
-        format.writeChunkAdTrailer(trailer, chunk_index, plain_len, flags);
-        return self.ad_buf[0 .. self.header_len + format.CHUNK_AD_TRAILER_LEN];
-    }
-};
-
-fn encryptChunks(ctx: ChunkContext, input: *io_mod.Input, output: *io_mod.Output) !void {
-    const buf = try ctx.gpa.alloc(u8, ctx.chunk_size);
-    defer ctx.gpa.free(buf);
+fn encryptChunks(
+    gpa: Allocator,
+    cipher: ChunkCipher,
+    reader: *Io.Reader,
+    writer: *Io.Writer,
+) !void {
+    const buf = try gpa.alloc(u8, cipher.chunk_size);
+    defer gpa.free(buf);
 
     var chunk_index: u64 = 0;
     while (true) {
-        const len = try input.reader().readSliceShort(buf);
-        const partial = len < ctx.chunk_size;
-        const is_final = partial or blk: {
-            _ = input.reader().peekByte() catch |err| switch (err) {
-                error.EndOfStream => break :blk true,
+        const len = try reader.readSliceShort(buf);
+        const is_final = len < buf.len or at_end: {
+            _ = reader.peekByte() catch |err| switch (err) {
+                error.EndOfStream => break :at_end true,
                 else => |e| return e,
             };
-            break :blk false;
+            break :at_end false;
         };
-        try emitChunk(ctx, output, chunk_index, buf[0..len], is_final);
+        try writeChunk(cipher, writer, chunk_index, buf[0..len], is_final);
         if (is_final) return;
         chunk_index = std.math.add(u64, chunk_index, 1) catch return error.ChunkIndexOverflow;
     }
 }
 
-fn emitChunk(ctx: ChunkContext, output: *io_mod.Output, chunk_index: u64, buf: []u8, is_final: bool) !void {
-    const flags: u8 = if (is_final) format.FINAL_CHUNK_FLAG else 0;
-    const plain_len: u32 = std.math.cast(u32, buf.len) orelse return error.ChunkPlainLenTooLarge;
-    const ad = ctx.updateAd(chunk_index, plain_len, flags);
-    const nonce = crypto.deriveChunkNonce(ctx.base_nonce, chunk_index);
-    const tag = crypto.encryptChunkInPlace(ctx.file_key, &nonce, buf, ad);
-    const framing = format.encodeChunkFraming(plain_len, flags);
-    var vec: [3][]const u8 = .{ &framing, buf, &tag };
-    try output.writer().writeVecAll(&vec);
+fn writeChunk(
+    cipher: ChunkCipher,
+    writer: *Io.Writer,
+    chunk_index: u64,
+    buf: []u8,
+    is_final: bool,
+) !void {
+    const framing: format.ChunkFraming = .{
+        .plain_len = std.math.cast(u32, buf.len) orelse return error.ChunkPlainLenTooLarge,
+        .is_final = is_final,
+    };
+    const framing_bytes = framing.toBytes();
+    const ad = cipher.updateAd(chunk_index, framing);
+    const nonce = crypto.deriveChunkNonce(cipher.base_nonce, chunk_index);
+    const tag = crypto.encryptChunkInPlace(cipher.key, &nonce, buf, ad);
+    var data: [3][]const u8 = .{ &framing_bytes, buf, &tag };
+    try writer.writeVecAll(&data);
 }
 
-pub fn runDecrypt(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    environ: std.process.Environ,
-    args: DecryptArgs,
-) !void {
-    var prevalidated_seed: ?crypto.DecapsulationSeed = null;
-    defer if (prevalidated_seed) |*s| std.crypto.secureZero(u8, s);
+pub fn runDecrypt(gpa: Allocator, io: Io, environ: Environ, args: cli.DecryptArgs) !void {
+    var recovery_seed: ?crypto.DecapsulationSeed = null;
+    defer if (recovery_seed) |*seed| secureZero(u8, seed);
 
     if (args.password) {
-        if (args.key_file != null) return error.KeyfilePasswordConflict;
+        if (args.key_file != null) return error.KeyFilePasswordConflict;
     } else {
         const path = args.key_file orelse return error.NoKeyOrPassword;
-        const key_file = try key_mod.readKeyFile(io, path);
+        const key_file = try key.readFile(io, path);
         switch (key_file.key) {
-            .decapsulation_seed => |dk| {
-                try key_mod.checkModePermissions(key_file.mode, args.insecure_perms);
-                prevalidated_seed = dk.seed;
+            .decapsulation_seed => |parsed| {
+                try key.checkPermissions(key_file.mode, args.insecure_perms);
+                recovery_seed = parsed.seed;
             },
-            .encapsulation_key => return error.KeyfileIsEk,
-            .composite => return error.KeyfileIsComposite,
+            .encapsulation_key => return error.KeyFileIsEk,
+            .composite => return error.KeyFileIsComposite,
         }
     }
 
-    var input = try io_mod.Input.open(io, gpa, args.input);
-    defer input.close(io);
+    var input: Input = try .open(gpa, io, args.input);
+    defer input.deinit(gpa, io);
 
-    var ad_buf: [format.MAX_CHUNK_AD_LEN]u8 = undefined;
-    const parsed_header = try format.Header.read(input.reader(), ad_buf[0..format.MAX_HEADER_LEN]);
+    var ad_buf: [format.max_chunk_ad_length]u8 = undefined;
+    const parsed_header = try format.Header.read(
+        input.reader(),
+        ad_buf[0..format.Header.max_encoded_length],
+    );
     const header = parsed_header.header;
-    const header_bytes = parsed_header.raw_bytes;
 
     var shared_secret: crypto.SharedSecret = undefined;
-    defer std.crypto.secureZero(u8, &shared_secret);
+    defer secureZero(u8, &shared_secret);
 
-    if (prevalidated_seed) |seed| {
-        shared_secret = try crypto.kemDecapsulate(&seed, &header.kem_ciphertext);
+    if (recovery_seed) |seed| {
+        const secret_key: crypto.Kem.SecretKey = .fromBytes(&seed);
+        shared_secret = try secret_key.decaps(&header.kem_ciphertext);
     } else {
         const blob = header.password_blob orelse return error.NotPasswordMode;
-        const source: password_mod.PasswordSource = if (input.is_stdin) .terminal else .stdin;
-        const pw = try password_mod.readPassword(gpa, io, environ, "Password: ", false, source);
+        const pw = try password.read(gpa, io, environ, .{
+            .source = if (input.is_stdin) .terminal else .stdin,
+        });
         defer {
-            std.crypto.secureZero(u8, pw);
+            secureZero(u8, pw);
             gpa.free(pw);
         }
-        var argon2_key = try password_mod.deriveKeyFromPassword(gpa, io, pw, &blob.argon2);
-        defer std.crypto.secureZero(u8, &argon2_key);
+        var argon2_key = try password.deriveKey(gpa, io, pw, &blob.argon2);
+        defer secureZero(u8, &argon2_key);
 
-        var seed = crypto.unwrapDkSeed(&argon2_key, &blob.encrypted_seed, &blob.seed_tag) catch
+        var seed = crypto.unwrapSeed(&argon2_key, &blob.encrypted_seed, &blob.seed_tag) catch
             return error.WrongPassword;
-        defer std.crypto.secureZero(u8, &seed);
+        defer secureZero(u8, &seed);
 
-        shared_secret = try crypto.kemDecapsulate(&seed, &header.kem_ciphertext);
+        const secret_key: crypto.Kem.SecretKey = .fromBytes(&seed);
+        shared_secret = try secret_key.decaps(&header.kem_ciphertext);
     }
 
-    var file_secrets = crypto.deriveFileSecrets(&shared_secret, &header.file_nonce);
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&file_secrets));
-    const file_key: *crypto.CipherKey = &file_secrets[0];
-    const base_nonce: *crypto.Nonce = &file_secrets[1];
+    var secrets = crypto.deriveFileSecrets(&shared_secret, &header.file_nonce);
+    defer secureZero(u8, std.mem.asBytes(&secrets));
 
-    var output = try io_mod.Output.open(io, gpa, args.output, args.force);
-    defer output.deinit(io);
+    var output: Output = try .open(gpa, io, args.output, args.force);
+    defer output.deinit(gpa, io);
 
-    const ctx: ChunkContext = .{
-        .gpa = gpa,
-        .file_key = file_key,
-        .base_nonce = base_nonce,
+    const cipher: ChunkCipher = .{
+        .key = &secrets.key,
+        .base_nonce = &secrets.base_nonce,
         .ad_buf = &ad_buf,
-        .header_len = header_bytes.len,
+        .header_len = parsed_header.raw_bytes.len,
         .chunk_size = header.chunk_size,
     };
-    try decryptChunks(ctx, &input, &output);
+    try decryptChunks(gpa, cipher, input.reader(), output.writer());
 
     try output.commit(io);
 }
 
-fn decryptChunks(ctx: ChunkContext, input: *io_mod.Input, output: *io_mod.Output) !void {
-    const buf = try ctx.gpa.alloc(u8, ctx.chunk_size);
-    defer ctx.gpa.free(buf);
+fn decryptChunks(
+    gpa: Allocator,
+    cipher: ChunkCipher,
+    reader: *Io.Reader,
+    writer: *Io.Writer,
+) !void {
+    const buf = try gpa.alloc(u8, cipher.chunk_size);
+    defer gpa.free(buf);
 
     var chunk_index: u64 = 0;
     while (true) {
-        var framing: [format.CHUNK_FRAMING_LEN]u8 = undefined;
-        try input.reader().readSliceAll(&framing);
-        const plain_len_u32, const flags = format.decodeChunkFraming(&framing);
-        const is_final = try format.validateChunkFlags(flags);
-        const plain_len: usize = plain_len_u32;
-        if (plain_len > ctx.chunk_size) return error.ChunkPlainLenExceedsChunkSize;
-        if (!is_final and plain_len != ctx.chunk_size) return error.NonFinalChunkBadLength;
-        try input.reader().readSliceAll(buf[0..plain_len]);
+        var framing_bytes: [format.ChunkFraming.encoded_length]u8 = undefined;
+        try reader.readSliceAll(&framing_bytes);
+        const framing: format.ChunkFraming = try .fromBytes(&framing_bytes);
+        if (framing.plain_len > buf.len) return error.ChunkPlainLenExceedsChunkSize;
+        if (!framing.is_final and framing.plain_len != buf.len) return error.NonFinalChunkBadLength;
+
+        const chunk = buf[0..framing.plain_len];
+        try reader.readSliceAll(chunk);
         var tag: crypto.Tag = undefined;
-        try input.reader().readSliceAll(&tag);
-        const nonce = crypto.deriveChunkNonce(ctx.base_nonce, chunk_index);
-        const ad = ctx.updateAd(chunk_index, plain_len_u32, flags);
-        crypto.decryptChunkInPlace(ctx.file_key, &nonce, buf[0..plain_len], &tag, ad) catch return error.AuthFailedForChunk;
-        try output.writer().writeAll(buf[0..plain_len]);
-        if (is_final) {
+        try reader.readSliceAll(&tag);
+
+        const nonce = crypto.deriveChunkNonce(cipher.base_nonce, chunk_index);
+        const ad = cipher.updateAd(chunk_index, framing);
+        try crypto.decryptChunkInPlace(cipher.key, &nonce, chunk, &tag, ad);
+        try writer.writeAll(chunk);
+
+        if (framing.is_final) {
             var probe: [1]u8 = undefined;
-            const extra = try input.reader().readSliceShort(&probe);
-            if (extra != 0) return error.TrailingBytesAfterFinal;
+            if (try reader.readSliceShort(&probe) != 0) return error.TrailingBytesAfterFinal;
             return;
         }
         chunk_index = std.math.add(u64, chunk_index, 1) catch return error.ChunkIndexOverflow;

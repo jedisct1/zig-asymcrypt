@@ -1,20 +1,23 @@
 const std = @import("std");
-
-const lib = @import("asymcrypt");
+const asymcrypt = @import("asymcrypt");
 
 pub fn main(init: std.process.Init) u8 {
     return realMain(init) catch |err| {
-        std.debug.print("asymcrypt: {s}\n", .{lib.errors.describe(err)});
+        std.debug.print("asymcrypt: {s}\n", .{asymcrypt.errors.describe(err)});
         return 1;
     };
 }
 
 fn realMain(init: std.process.Init) !u8 {
-    var iter = try init.minimal.args.iterateAllocator(init.gpa);
+    const gpa = init.gpa;
+    const io = init.io;
+    const environ = init.minimal.environ;
+
+    var iter = try init.minimal.args.iterateAllocator(gpa);
     defer iter.deinit();
     _ = iter.next();
 
-    const cmd = lib.cli.parseFromIterator(init.gpa, &iter) catch |err| {
+    const command = asymcrypt.cli.parseFromIterator(gpa, &iter) catch |err| {
         std.debug.print(
             \\asymcrypt: {s}
             \\
@@ -23,14 +26,14 @@ fn realMain(init: std.process.Init) !u8 {
             \\  asymcrypt encrypt -k KEY [-i IN] [-o OUT] [--chunk-size N] [--force] [--insecure-perms]
             \\  asymcrypt decrypt (-k RECOVERY | --password) [-i IN] [-o OUT] [--force] [--insecure-perms]
             \\
-        , .{lib.errors.describe(err)});
+        , .{asymcrypt.errors.describe(err)});
         return 1;
     };
 
-    switch (cmd) {
-        .init => |a| try lib.pipeline.runInit(init.gpa, init.io, init.minimal.environ, a),
-        .encrypt => |a| try lib.pipeline.runEncrypt(init.gpa, init.io, a),
-        .decrypt => |a| try lib.pipeline.runDecrypt(init.gpa, init.io, init.minimal.environ, a),
+    switch (command) {
+        .init => |args| try asymcrypt.pipeline.runInit(gpa, io, environ, args),
+        .encrypt => |args| try asymcrypt.pipeline.runEncrypt(gpa, io, args),
+        .decrypt => |args| try asymcrypt.pipeline.runDecrypt(gpa, io, environ, args),
     }
     return 0;
 }

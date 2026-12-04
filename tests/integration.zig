@@ -1,58 +1,54 @@
-const std = @import("std");
-const lib = @import("asymcrypt");
-const cli = lib.cli;
-const crypto = lib.crypto;
-const format = lib.format;
-const key_mod = lib.key;
-const pipeline = lib.pipeline;
+const builtin = @import("builtin");
 
-const testing = std.testing;
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Environ = std.process.Environ;
 const Io = std.Io;
+const testing = std.testing;
+const io = testing.io;
+
+const asymcrypt = @import("asymcrypt");
+const cli = asymcrypt.cli;
+const crypto = asymcrypt.crypto;
+const key = asymcrypt.key;
+const pipeline = asymcrypt.pipeline;
 
 const TmpFixture = struct {
     tmp: testing.TmpDir,
     base: []u8,
 
-    pub fn init(gpa: std.mem.Allocator) !TmpFixture {
-        var t = testing.tmpDir(.{});
-        const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &t.sub_path });
-        return .{ .tmp = t, .base = base };
+    pub fn init(gpa: Allocator) !TmpFixture {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const base = try Io.Dir.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        return .{ .tmp = tmp, .base = base };
     }
 
-    pub fn deinit(self: *TmpFixture, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *TmpFixture, gpa: Allocator) void {
         gpa.free(self.base);
         self.tmp.cleanup();
     }
 
-    pub fn path(self: *const TmpFixture, gpa: std.mem.Allocator, name: []const u8) ![]u8 {
-        return std.fs.path.join(gpa, &.{ self.base, name });
+    pub fn path(self: *const TmpFixture, gpa: Allocator, name: []const u8) ![]u8 {
+        return Io.Dir.path.join(gpa, &.{ self.base, name });
     }
 
     pub fn writeFile(self: *const TmpFixture, name: []const u8, data: []const u8) !void {
-        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = data, .flags = .{ .truncate = true } });
+        try self.tmp.dir.writeFile(io, .{ .sub_path = name, .data = data });
     }
 
-    pub fn readFile(self: *const TmpFixture, gpa: std.mem.Allocator, name: []const u8) ![]u8 {
-        var f = try self.tmp.dir.openFile(testing.io, name, .{ .mode = .read_only });
-        defer f.close(testing.io);
-        const sz = try f.length(testing.io);
-        const buf = try gpa.alloc(u8, @intCast(sz));
-        errdefer gpa.free(buf);
-        var rbuf: [4096]u8 = undefined;
-        var r = f.reader(testing.io, &rbuf);
-        try r.interface.readSliceAll(buf);
-        return buf;
+    pub fn readFile(self: *const TmpFixture, gpa: Allocator, name: []const u8) ![]u8 {
+        return self.tmp.dir.readFileAlloc(io, name, gpa, .unlimited);
     }
 
     pub fn exists(self: *const TmpFixture, name: []const u8) bool {
-        var f = self.tmp.dir.openFile(testing.io, name, .{ .mode = .read_only, .path_only = true }) catch return false;
-        f.close(testing.io);
+        self.tmp.dir.access(io, name, .{}) catch return false;
         return true;
     }
 };
 
-fn passwordEnviron(comptime password: [:0]const u8) std.process.Environ {
-    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) {
+fn passwordEnviron(comptime password: [:0]const u8) Environ {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) {
         @compileError("password env override not implemented for this platform in tests");
     }
     const Static = struct {
@@ -97,7 +93,7 @@ fn encryptArgs(key_file: []const u8, input: []const u8, output: []const u8) cli.
     };
 }
 
-fn decryptKeyfileArgs(
+fn decryptKeyFileArgs(
     key_file: []const u8,
     input: []const u8,
     output: []const u8,
@@ -119,7 +115,7 @@ fn decryptPasswordArgs(input: []const u8, output: []const u8) cli.DecryptArgs {
     };
 }
 
-const empty_env: std.process.Environ = .empty;
+const empty_env: Environ = .empty;
 
 test "init random mode writes EK and DK seed files" {
     const gpa = testing.allocator;
@@ -131,22 +127,22 @@ test "init random mode writes EK and DK seed files" {
     const rec = try fix.path(gpa, "recovery.key");
     defer gpa.free(rec);
 
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     const dev_bytes = try fix.readFile(gpa, "device.key");
     defer gpa.free(dev_bytes);
     const rec_bytes = try fix.readFile(gpa, "recovery.key");
     defer gpa.free(rec_bytes);
 
-    try testing.expectEqual(@as(usize, key_mod.EK_FILE_LEN), dev_bytes.len);
-    try testing.expectEqual(@as(usize, key_mod.DK_SEED_FILE_LEN), rec_bytes.len);
-    try testing.expectEqual(@as(u8, key_mod.KEY_TYPE_EK), dev_bytes[0]);
-    try testing.expectEqual(@as(u8, key_mod.KEY_TYPE_DK_SEED), rec_bytes[0]);
+    try testing.expectEqual(key.ek_file_length, dev_bytes.len);
+    try testing.expectEqual(key.dk_seed_file_length, rec_bytes.len);
+    try testing.expectEqual(@backingInt(key.Type.encapsulation_key), dev_bytes[0]);
+    try testing.expectEqual(@backingInt(key.Type.decapsulation_seed), rec_bytes[0]);
 
-    const dev_p = try key_mod.parseKeyFile(dev_bytes);
-    const rec_p = try key_mod.parseKeyFile(rec_bytes);
-    try testing.expect(dev_p.isPublic());
-    try testing.expect(!rec_p.isPublic());
+    const dev_parsed = try key.parse(dev_bytes);
+    const rec_parsed = try key.parse(rec_bytes);
+    try testing.expect(dev_parsed.isPublic());
+    try testing.expect(!rec_parsed.isPublic());
 }
 
 test "init random mode hex" {
@@ -159,7 +155,7 @@ test "init random mode hex" {
     const rec = try fix.path(gpa, "recovery.key");
     defer gpa.free(rec);
 
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInitHex(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInitHex(dev, rec));
 
     inline for (.{ "device.key", "recovery.key" }) |name| {
         const bytes = try fix.readFile(gpa, name);
@@ -177,20 +173,13 @@ test "init random mode files are mode 0600/0644" {
     defer gpa.free(dev);
     const rec = try fix.path(gpa, "recovery.key");
     defer gpa.free(rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     if (@hasDecl(Io.File.Permissions, "toMode")) {
-        var rf = try fix.tmp.dir.openFile(testing.io, "recovery.key", .{ .mode = .read_only });
-        defer rf.close(testing.io);
-        const rstat = try rf.stat(testing.io);
-        const rmode: u32 = @intCast(rstat.permissions.toMode() & 0o777);
-        try testing.expectEqual(@as(u32, 0o600), rmode);
-
-        var df = try fix.tmp.dir.openFile(testing.io, "device.key", .{ .mode = .read_only });
-        defer df.close(testing.io);
-        const dstat = try df.stat(testing.io);
-        const dmode: u32 = @intCast(dstat.permissions.toMode() & 0o777);
-        try testing.expectEqual(@as(u32, 0o644), dmode);
+        const rec_stat = try fix.tmp.dir.statFile(io, "recovery.key", .{});
+        try testing.expectEqual(0o600, rec_stat.permissions.toMode() & 0o777);
+        const dev_stat = try fix.tmp.dir.statFile(io, "device.key", .{});
+        try testing.expectEqual(0o644, dev_stat.permissions.toMode() & 0o777);
     }
 }
 
@@ -202,12 +191,12 @@ test "password mode writes composite key" {
     const dev = try fix.path(gpa, "device.key");
     defer gpa.free(dev);
 
-    try pipeline.runInit(gpa, testing.io, passwordEnviron("hunter2"), passwordInit(dev));
+    try pipeline.runInit(gpa, io, passwordEnviron("hunter2"), passwordInit(dev));
     const bytes = try fix.readFile(gpa, "device.key");
     defer gpa.free(bytes);
-    try testing.expectEqual(@as(usize, key_mod.COMPOSITE_FILE_LEN), bytes.len);
-    try testing.expectEqual(@as(u8, key_mod.KEY_TYPE_COMPOSITE), bytes[0]);
-    const parsed = try key_mod.parseKeyFile(bytes);
+    try testing.expectEqual(key.composite_file_length, bytes.len);
+    try testing.expectEqual(@backingInt(key.Type.composite), bytes[0]);
+    const parsed = try key.parse(bytes);
     try testing.expect(!parsed.isPublic());
     try testing.expect(parsed == .composite);
 }
@@ -219,7 +208,10 @@ test "init paths must differ" {
 
     const same = try fix.path(gpa, "k.key");
     defer gpa.free(same);
-    try testing.expectError(error.SamePathForCurrentAndRecovery, pipeline.runInit(gpa, testing.io, empty_env, randomInit(same, same)));
+    try testing.expectError(
+        error.SamePathForCurrentAndRecovery,
+        pipeline.runInit(gpa, io, empty_env, randomInit(same, same)),
+    );
     try testing.expect(!fix.exists("k.key"));
 }
 
@@ -231,7 +223,7 @@ test "random mode requires recovery_out" {
     const dev = try fix.path(gpa, "device.key");
     defer gpa.free(dev);
     const args: cli.InitArgs = .{ .out = dev };
-    try testing.expectError(error.RecoveryOutRequired, pipeline.runInit(gpa, testing.io, empty_env, args));
+    try testing.expectError(error.RecoveryOutRequired, pipeline.runInit(gpa, io, empty_env, args));
     try testing.expect(!fix.exists("device.key"));
 }
 
@@ -245,8 +237,12 @@ test "password mode rejects recovery_out" {
     const rec = try fix.path(gpa, "recovery.key");
     defer gpa.free(rec);
 
-    const args: cli.InitArgs = .{ .out = dev, .recovery_out = rec, .password = true, .argon2_mem = 8 * 1024, .argon2_iters = 1, .argon2_lanes = 1 };
-    try testing.expectError(error.RecoveryOutWithPassword, pipeline.runInit(gpa, testing.io, passwordEnviron("hunter2"), args));
+    var args = passwordInit(dev);
+    args.recovery_out = rec;
+    try testing.expectError(
+        error.RecoveryOutWithPassword,
+        pipeline.runInit(gpa, io, passwordEnviron("hunter2"), args),
+    );
     try testing.expect(!fix.exists("device.key"));
     try testing.expect(!fix.exists("recovery.key"));
 }
@@ -259,7 +255,10 @@ test "argon2 zero iters rejected" {
     defer gpa.free(k);
     var a = passwordInit(k);
     a.argon2_iters = 0;
-    try testing.expectError(error.Argon2ItersTooSmall, pipeline.runInit(gpa, testing.io, passwordEnviron("hunter2"), a));
+    try testing.expectError(
+        error.Argon2ItersTooSmall,
+        pipeline.runInit(gpa, io, passwordEnviron("hunter2"), a),
+    );
     try testing.expect(!fix.exists("k.key"));
 }
 
@@ -273,7 +272,10 @@ test "argon2 flag without password rejected" {
     defer gpa.free(rec);
     var a = randomInit(dev, rec);
     a.argon2_mem = 65536;
-    try testing.expectError(error.Argon2FlagsRequirePassword, pipeline.runInit(gpa, testing.io, empty_env, a));
+    try testing.expectError(
+        error.Argon2FlagsRequirePassword,
+        pipeline.runInit(gpa, io, empty_env, a),
+    );
     try testing.expect(!fix.exists("k.key"));
     try testing.expect(!fix.exists("r.key"));
 }
@@ -294,10 +296,10 @@ test "round trip recovers with offline key" {
     const out = try fix.path(gpa, "plain.out");
     defer gpa.free(out);
 
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
     try fix.writeFile("plain.txt", "hello two-file init");
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, cipher));
-    try pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(rec, cipher, out));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, cipher));
+    try pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(rec, cipher, out));
 
     const got = try fix.readFile(gpa, "plain.out");
     defer gpa.free(got);
@@ -320,13 +322,13 @@ test "empty round trip" {
     const out = try fix.path(gpa, "p.out");
     defer gpa.free(out);
 
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
     try fix.writeFile("p", "");
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, cipher));
-    try pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(rec, cipher, out));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, cipher));
+    try pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(rec, cipher, out));
     const got = try fix.readFile(gpa, "p.out");
     defer gpa.free(got);
-    try testing.expectEqual(@as(usize, 0), got.len);
+    try testing.expectEqual(0, got.len);
 }
 
 test "multi-chunk round trip" {
@@ -345,7 +347,7 @@ test "multi-chunk round trip" {
     const out = try fix.path(gpa, "big.out");
     defer gpa.free(out);
 
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     const data = try gpa.alloc(u8, 250_000);
     defer gpa.free(data);
@@ -354,8 +356,8 @@ test "multi-chunk round trip" {
 
     var args = encryptArgs(dev, plain, cipher);
     args.chunk_size = 32 * 1024;
-    try pipeline.runEncrypt(gpa, testing.io, args);
-    try pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(rec, cipher, out));
+    try pipeline.runEncrypt(gpa, io, args);
+    try pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(rec, cipher, out));
 
     const got = try fix.readFile(gpa, "big.out");
     defer gpa.free(got);
@@ -378,7 +380,7 @@ test "exact chunk boundary" {
     const out = try fix.path(gpa, "b.out");
     defer gpa.free(out);
 
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
     const chunk: u32 = 4096;
     const data = try gpa.alloc(u8, chunk * 3);
     defer gpa.free(data);
@@ -387,8 +389,8 @@ test "exact chunk boundary" {
 
     var args = encryptArgs(dev, plain, cipher);
     args.chunk_size = chunk;
-    try pipeline.runEncrypt(gpa, testing.io, args);
-    try pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(rec, cipher, out));
+    try pipeline.runEncrypt(gpa, io, args);
+    try pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(rec, cipher, out));
 
     const got = try fix.readFile(gpa, "b.out");
     defer gpa.free(got);
@@ -405,10 +407,9 @@ test "multiple independent encryptions" {
     const rec = try fix.path(gpa, "rec.key");
     defer gpa.free(rec);
 
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
-    var i: u32 = 0;
-    while (i < 6) : (i += 1) {
+    for (0..6) |i| {
         const plain_name = try std.fmt.allocPrint(gpa, "p{d}.txt", .{i});
         defer gpa.free(plain_name);
         const ct_name = try std.fmt.allocPrint(gpa, "ct{d}.bin", .{i});
@@ -426,8 +427,8 @@ test "multiple independent encryptions" {
         const payload = try std.fmt.allocPrint(gpa, "payload {d}", .{i});
         defer gpa.free(payload);
         try fix.writeFile(plain_name, payload);
-        try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain_path, ct_path));
-        try pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(rec, ct_path, out_path));
+        try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain_path, ct_path));
+        try pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(rec, ct_path, out_path));
         const got = try fix.readFile(gpa, out_name);
         defer gpa.free(got);
         try testing.expectEqualStrings(payload, got);
@@ -443,7 +444,7 @@ test "encrypt rejects DK seed key" {
     defer gpa.free(dev);
     const rec = try fix.path(gpa, "rec.key");
     defer gpa.free(rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     const plain = try fix.path(gpa, "p.txt");
     defer gpa.free(plain);
@@ -451,7 +452,10 @@ test "encrypt rejects DK seed key" {
     defer gpa.free(ct);
     try fix.writeFile("p.txt", "should not encrypt");
 
-    try testing.expectError(error.KeyfileIsDkSeed, pipeline.runEncrypt(gpa, testing.io, encryptArgs(rec, plain, ct)));
+    try testing.expectError(
+        error.KeyFileIsDkSeed,
+        pipeline.runEncrypt(gpa, io, encryptArgs(rec, plain, ct)),
+    );
     try testing.expect(!fix.exists("p.enc"));
 }
 
@@ -464,7 +468,7 @@ test "decrypt rejects EK key" {
     defer gpa.free(dev);
     const rec = try fix.path(gpa, "rec.key");
     defer gpa.free(rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     const plain = try fix.path(gpa, "p.txt");
     defer gpa.free(plain);
@@ -474,9 +478,12 @@ test "decrypt rejects EK key" {
     defer gpa.free(out);
 
     try fix.writeFile("p.txt", "hi");
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, ct));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, ct));
 
-    try testing.expectError(error.KeyfileIsEk, pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(dev, ct, out)));
+    try testing.expectError(
+        error.KeyFileIsEk,
+        pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(dev, ct, out)),
+    );
     try testing.expect(!fix.exists("out.bin"));
 }
 
@@ -489,24 +496,27 @@ test "wrong recovery key fails" {
     defer gpa.free(dev);
     const rec = try fix.path(gpa, "rec.key");
     defer gpa.free(rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     const plain = try fix.path(gpa, "p.txt");
     defer gpa.free(plain);
     const ct = try fix.path(gpa, "p.enc");
     defer gpa.free(ct);
     try fix.writeFile("p.txt", "hello");
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, ct));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, ct));
 
     const other_dev = try fix.path(gpa, "other.dev");
     defer gpa.free(other_dev);
     const other_rec = try fix.path(gpa, "other.rec");
     defer gpa.free(other_rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(other_dev, other_rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(other_dev, other_rec));
 
     const out = try fix.path(gpa, "oops.out");
     defer gpa.free(out);
-    try testing.expectError(error.AuthFailedForChunk, pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(other_rec, ct, out)));
+    try testing.expectError(
+        error.AuthenticationFailed,
+        pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(other_rec, ct, out)),
+    );
 }
 
 test "tampered chunk fails authentication" {
@@ -518,7 +528,7 @@ test "tampered chunk fails authentication" {
     defer gpa.free(dev);
     const rec = try fix.path(gpa, "rec.key");
     defer gpa.free(rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     const data = try gpa.alloc(u8, 300_000);
     defer gpa.free(data);
@@ -531,7 +541,7 @@ test "tampered chunk fails authentication" {
     defer gpa.free(ct);
     var args = encryptArgs(dev, plain, ct);
     args.chunk_size = 64 * 1024;
-    try pipeline.runEncrypt(gpa, testing.io, args);
+    try pipeline.runEncrypt(gpa, io, args);
 
     var ct_bytes = try fix.readFile(gpa, "t.enc");
     defer gpa.free(ct_bytes);
@@ -540,7 +550,10 @@ test "tampered chunk fails authentication" {
 
     const out = try fix.path(gpa, "out.bin");
     defer gpa.free(out);
-    try testing.expectError(error.AuthFailedForChunk, pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(rec, ct, out)));
+    try testing.expectError(
+        error.AuthenticationFailed,
+        pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(rec, ct, out)),
+    );
     try testing.expect(!fix.exists("out.bin"));
 }
 
@@ -553,7 +566,7 @@ test "refuse overwrite without force" {
     defer gpa.free(dev);
     const rec = try fix.path(gpa, "rec.key");
     defer gpa.free(rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     try fix.writeFile("o.plain", "x");
     try fix.writeFile("o.enc", "existing");
@@ -561,7 +574,10 @@ test "refuse overwrite without force" {
     defer gpa.free(plain);
     const ct = try fix.path(gpa, "o.enc");
     defer gpa.free(ct);
-    try testing.expectError(error.OutputExists, pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, ct)));
+    try testing.expectError(
+        error.OutputExists,
+        pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, ct)),
+    );
 
     const after = try fix.readFile(gpa, "o.enc");
     defer gpa.free(after);
@@ -577,7 +593,7 @@ test "device key unchanged after encryption" {
     defer gpa.free(dev);
     const rec = try fix.path(gpa, "rec.key");
     defer gpa.free(rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     const before = try fix.readFile(gpa, "dev.key");
     defer gpa.free(before);
@@ -587,7 +603,7 @@ test "device key unchanged after encryption" {
     defer gpa.free(plain);
     const ctp = try fix.path(gpa, "p.enc");
     defer gpa.free(ctp);
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, ctp));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, ctp));
 
     const after = try fix.readFile(gpa, "dev.key");
     defer gpa.free(after);
@@ -602,18 +618,18 @@ test "password round trip" {
     const dev = try fix.path(gpa, "k.key");
     defer gpa.free(dev);
     const env = passwordEnviron("correct horse battery staple");
-    try pipeline.runInit(gpa, testing.io, env, passwordInit(dev));
+    try pipeline.runInit(gpa, io, env, passwordInit(dev));
 
     try fix.writeFile("p", "top secret backup");
     const plain = try fix.path(gpa, "p");
     defer gpa.free(plain);
     const ct = try fix.path(gpa, "p.enc");
     defer gpa.free(ct);
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, ct));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, ct));
 
     const out = try fix.path(gpa, "p.dec");
     defer gpa.free(out);
-    try pipeline.runDecrypt(gpa, testing.io, env, decryptPasswordArgs(ct, out));
+    try pipeline.runDecrypt(gpa, io, env, decryptPasswordArgs(ct, out));
 
     const got = try fix.readFile(gpa, "p.dec");
     defer gpa.free(got);
@@ -627,18 +643,21 @@ test "wrong password fails" {
 
     const dev = try fix.path(gpa, "k.key");
     defer gpa.free(dev);
-    try pipeline.runInit(gpa, testing.io, passwordEnviron("right one"), passwordInit(dev));
+    try pipeline.runInit(gpa, io, passwordEnviron("right one"), passwordInit(dev));
 
     try fix.writeFile("p", "x");
     const plain = try fix.path(gpa, "p");
     defer gpa.free(plain);
     const ct = try fix.path(gpa, "p.enc");
     defer gpa.free(ct);
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, ct));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, ct));
 
     const out = try fix.path(gpa, "oops.out");
     defer gpa.free(out);
-    try testing.expectError(error.WrongPassword, pipeline.runDecrypt(gpa, testing.io, passwordEnviron("wrong one"), decryptPasswordArgs(ct, out)));
+    try testing.expectError(
+        error.WrongPassword,
+        pipeline.runDecrypt(gpa, io, passwordEnviron("wrong one"), decryptPasswordArgs(ct, out)),
+    );
 }
 
 test "password hex round trip" {
@@ -649,7 +668,7 @@ test "password hex round trip" {
     const dev = try fix.path(gpa, "k.key");
     defer gpa.free(dev);
     const env = passwordEnviron("hex test pw");
-    try pipeline.runInit(gpa, testing.io, env, passwordInitHex(dev));
+    try pipeline.runInit(gpa, io, env, passwordInitHex(dev));
 
     const dev_bytes = try fix.readFile(gpa, "k.key");
     defer gpa.free(dev_bytes);
@@ -660,11 +679,11 @@ test "password hex round trip" {
     defer gpa.free(plain);
     const ct = try fix.path(gpa, "p.enc");
     defer gpa.free(ct);
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, ct));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, ct));
 
     const out = try fix.path(gpa, "p.dec");
     defer gpa.free(out);
-    try pipeline.runDecrypt(gpa, testing.io, env, decryptPasswordArgs(ct, out));
+    try pipeline.runDecrypt(gpa, io, env, decryptPasswordArgs(ct, out));
 
     const got = try fix.readFile(gpa, "p.dec");
     defer gpa.free(got);
@@ -680,23 +699,29 @@ test "device key cannot decrypt" {
     defer gpa.free(dev);
     const rec = try fix.path(gpa, "rec.key");
     defer gpa.free(rec);
-    try pipeline.runInit(gpa, testing.io, empty_env, randomInit(dev, rec));
+    try pipeline.runInit(gpa, io, empty_env, randomInit(dev, rec));
 
     try fix.writeFile("p", "secret");
     const plain = try fix.path(gpa, "p");
     defer gpa.free(plain);
     const ct = try fix.path(gpa, "p.enc");
     defer gpa.free(ct);
-    try pipeline.runEncrypt(gpa, testing.io, encryptArgs(dev, plain, ct));
+    try pipeline.runEncrypt(gpa, io, encryptArgs(dev, plain, ct));
 
     const out = try fix.path(gpa, "oops.out");
     defer gpa.free(out);
-    try testing.expectError(error.KeyfileIsEk, pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(dev, ct, out)));
+    try testing.expectError(
+        error.KeyFileIsEk,
+        pipeline.runDecrypt(gpa, io, empty_env, decryptKeyFileArgs(dev, ct, out)),
+    );
 }
 
 test "decrypt rejects conflicting key_file and password" {
     const args: cli.DecryptArgs = .{ .key_file = "rec.key", .password = true };
-    try testing.expectError(error.KeyfilePasswordConflict, pipeline.runDecrypt(testing.allocator, testing.io, empty_env, args));
+    try testing.expectError(
+        error.KeyFilePasswordConflict,
+        pipeline.runDecrypt(testing.allocator, io, empty_env, args),
+    );
 }
 
 test "oversized key file is rejected" {
@@ -704,11 +729,15 @@ test "oversized key file is rejected" {
     var fix = try TmpFixture.init(gpa);
     defer fix.deinit(gpa);
 
-    const hex_seed_file = std.fmt.bytesToHex([_]u8{key_mod.KEY_TYPE_DK_SEED} ++ @as(crypto.DecapsulationSeed, @splat(7)), .lower);
+    const seed: crypto.DecapsulationSeed = @splat(7);
+    var buffer: [key.max_encoded_length]u8 = undefined;
+    const encoded = key.encodeDecapsulationSeed(&buffer, &seed, .hex);
     const padding: [64 * 1024]u8 = @splat(' ');
-    try fix.writeFile("huge.key", &(hex_seed_file ++ padding));
+    const data = try std.mem.concat(gpa, u8, &.{ encoded, &padding });
+    defer gpa.free(data);
+    try fix.writeFile("huge.key", data);
 
     const path = try fix.path(gpa, "huge.key");
     defer gpa.free(path);
-    try testing.expectError(error.UnrecognisedKeyFile, key_mod.readKeyFile(testing.io, path));
+    try testing.expectError(error.UnrecognizedKeyFile, key.readFile(io, path));
 }
