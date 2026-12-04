@@ -20,6 +20,11 @@ pub const CHUNK_FRAMING_LEN: usize = 4 + 1;
 pub const CHUNK_AD_TRAILER_LEN: usize = 8 + 4 + 1;
 pub const MAX_CHUNK_AD_LEN: usize = MAX_HEADER_LEN + CHUNK_AD_TRAILER_LEN;
 
+pub const MAX_ARGON2_MEM_KIB: u32 = 2 * 1024 * 1024;
+pub const MAX_ARGON2_ITERATIONS: u32 = 64;
+pub const MIN_ARGON2_MEM_KIB_PER_LANE: u32 = 8;
+pub const MAX_ARGON2_LANES: u32 = MAX_ARGON2_MEM_KIB / MIN_ARGON2_MEM_KIB_PER_LANE;
+
 pub const Argon2Meta = struct {
     salt: [16]u8,
     mem_kib: u32,
@@ -39,16 +44,22 @@ pub const Argon2Meta = struct {
     pub const DecodeError = error{
         BadArgon2MetadataLength,
         UnknownKdfId,
+        Argon2CostTooHigh,
     };
 
     pub fn decode(buf: []const u8) DecodeError!Argon2Meta {
         if (buf.len != ARGON2_METADATA_LEN) return error.BadArgon2MetadataLength;
         if (buf[0] != KDF_ARGON2ID) return error.UnknownKdfId;
+        const mem_kib = std.mem.readInt(u32, buf[17..21], .little);
+        const iterations = std.mem.readInt(u32, buf[21..25], .little);
+        const parallelism = std.mem.readInt(u32, buf[25..29], .little);
+        if (mem_kib > MAX_ARGON2_MEM_KIB or iterations > MAX_ARGON2_ITERATIONS or parallelism > MAX_ARGON2_LANES)
+            return error.Argon2CostTooHigh;
         return .{
             .salt = buf[1..17].*,
-            .mem_kib = std.mem.readInt(u32, buf[17..21], .little),
-            .iterations = std.mem.readInt(u32, buf[21..25], .little),
-            .parallelism = std.mem.readInt(u32, buf[25..29], .little),
+            .mem_kib = mem_kib,
+            .iterations = iterations,
+            .parallelism = parallelism,
         };
     }
 
@@ -291,4 +302,20 @@ test "chunk framing round-trip" {
     try std.testing.expectEqual(true, try validateChunkFlags(dec[1]));
     try std.testing.expectEqual(false, try validateChunkFlags(0));
     try std.testing.expectError(error.UnknownChunkFlags, validateChunkFlags(0x80));
+}
+
+test "argon2 metadata rejects excessive costs" {
+    const max: Argon2Meta = .{
+        .salt = @splat(0x22),
+        .mem_kib = MAX_ARGON2_MEM_KIB,
+        .iterations = MAX_ARGON2_ITERATIONS,
+        .parallelism = MAX_ARGON2_LANES,
+    };
+    _ = try Argon2Meta.decode(&max.encode());
+
+    inline for (.{ "mem_kib", "iterations", "parallelism" }) |field| {
+        var meta = max;
+        @field(meta, field) += 1;
+        try std.testing.expectError(error.Argon2CostTooHigh, Argon2Meta.decode(&meta.encode()));
+    }
 }

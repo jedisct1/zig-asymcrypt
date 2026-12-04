@@ -43,7 +43,7 @@ pub fn runInit(
             .parallelism = params[2],
         };
 
-        const pw = try password_mod.readPassword(gpa, io, environ, "Password: ", true);
+        const pw = try password_mod.readPassword(gpa, io, environ, "Password: ", true, .stdin);
         defer {
             std.crypto.secureZero(u8, pw);
             gpa.free(pw);
@@ -108,17 +108,12 @@ pub fn runEncrypt(
 ) !void {
     try cli.validateChunkSize(args.chunk_size);
 
-    const checked = try key_mod.readKeyFileChecked(io, gpa, args.key_file, true);
-    defer {
-        std.crypto.secureZero(u8, checked.bytes);
-        gpa.free(checked.bytes);
-    }
-    const parsed = try key_mod.parseKeyFile(checked.bytes);
+    const key_file = try key_mod.readKeyFile(io, args.key_file);
 
-    const ek_bytes: crypto.EncapsulationKey, const password_blob: ?format.PasswordBlob = switch (parsed) {
+    const ek_bytes: crypto.EncapsulationKey, const password_blob: ?format.PasswordBlob = switch (key_file.key) {
         .encapsulation_key => |ek| .{ ek.ek_bytes, null },
         .composite => |c| blk: {
-            _ = try key_mod.checkKeyPermissions(io, args.key_file, args.insecure_perms);
+            try key_mod.checkModePermissions(key_file.mode, args.insecure_perms);
             break :blk .{ c.ek_bytes, try format.PasswordBlob.decode(&c.password_blob_bytes) };
         },
         .decapsulation_seed => return error.KeyfileIsDkSeed,
@@ -222,18 +217,13 @@ pub fn runDecrypt(
     defer if (prevalidated_seed) |*s| std.crypto.secureZero(u8, s);
 
     if (args.password) {
-        if (args.key_file != null) return error.NoKeyOrPassword;
+        if (args.key_file != null) return error.KeyfilePasswordConflict;
     } else {
         const path = args.key_file orelse return error.NoKeyOrPassword;
-        const checked = try key_mod.readKeyFileChecked(io, gpa, path, true);
-        defer {
-            std.crypto.secureZero(u8, checked.bytes);
-            gpa.free(checked.bytes);
-        }
-        const parsed = try key_mod.parseKeyFile(checked.bytes);
-        switch (parsed) {
+        const key_file = try key_mod.readKeyFile(io, path);
+        switch (key_file.key) {
             .decapsulation_seed => |dk| {
-                _ = try key_mod.checkKeyPermissions(io, path, args.insecure_perms);
+                try key_mod.checkModePermissions(key_file.mode, args.insecure_perms);
                 prevalidated_seed = dk.seed;
             },
             .encapsulation_key => return error.KeyfileIsEk,
@@ -256,7 +246,8 @@ pub fn runDecrypt(
         shared_secret = try crypto.kemDecapsulate(&seed, &header.kem_ciphertext);
     } else {
         const blob = header.password_blob orelse return error.NotPasswordMode;
-        const pw = try password_mod.readPassword(gpa, io, environ, "Password: ", false);
+        const source: password_mod.PasswordSource = if (input.is_stdin) .terminal else .stdin;
+        const pw = try password_mod.readPassword(gpa, io, environ, "Password: ", false, source);
         defer {
             std.crypto.secureZero(u8, pw);
             gpa.free(pw);
@@ -312,12 +303,12 @@ fn decryptChunks(ctx: ChunkContext, input: *io_mod.Input, output: *io_mod.Output
         const ad = ctx.updateAd(chunk_index, plain_len_u32, flags);
         crypto.decryptChunkInPlace(ctx.file_key, &nonce, buf[0..plain_len], &tag, ad) catch return error.AuthFailedForChunk;
         try output.writer().writeAll(buf[0..plain_len]);
-        chunk_index = std.math.add(u64, chunk_index, 1) catch return error.ChunkIndexOverflow;
         if (is_final) {
             var probe: [1]u8 = undefined;
             const extra = try input.reader().readSliceShort(&probe);
             if (extra != 0) return error.TrailingBytesAfterFinal;
             return;
         }
+        chunk_index = std.math.add(u64, chunk_index, 1) catch return error.ChunkIndexOverflow;
     }
 }

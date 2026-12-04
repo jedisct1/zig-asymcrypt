@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const stdio_path = "-";
 
@@ -6,6 +7,21 @@ const buffer_size: usize = 64 * 1024;
 
 fn isStdio(path: ?[]const u8) bool {
     return path == null or std.mem.eql(u8, path.?, stdio_path);
+}
+
+/// Gives a finished file its final name, and makes sure that it survives a power loss.
+pub fn commitAtomic(io: std.Io, atomic: *std.Io.File.Atomic, replace: bool) !void {
+    try atomic.file.sync(io);
+    if (replace) try atomic.replace(io) else try atomic.link(io);
+    syncDir(io, atomic.dir);
+}
+
+/// Not all filesystems support this, so errors are ignored.
+fn syncDir(io: std.Io, dir: std.Io.Dir) void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    const file = dir.openFile(io, ".", .{}) catch return;
+    defer file.close(io);
+    _ = std.posix.system.fsync(file.handle);
 }
 
 pub const Input = struct {
@@ -110,16 +126,9 @@ pub const Output = struct {
         try self.file_writer.interface.flush();
         switch (self.state) {
             .stdout => {},
-            .staged => |*s| {
-                try self.file_writer.file.sync(io);
-                if (s.force) {
-                    try s.atomic.replace(io);
-                } else {
-                    s.atomic.link(io) catch |err| switch (err) {
-                        error.PathAlreadyExists => return error.OutputExists,
-                        else => |e| return e,
-                    };
-                }
+            .staged => |*s| commitAtomic(io, &s.atomic, s.force) catch |err| switch (err) {
+                error.PathAlreadyExists => return error.OutputExists,
+                else => |e| return e,
             },
         }
     }

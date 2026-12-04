@@ -1,6 +1,7 @@
 const std = @import("std");
 const crypto = @import("crypto.zig");
 const format = @import("format.zig");
+const io_mod = @import("io.zig");
 
 pub const KEY_TYPE_EK: u8 = 0x01;
 pub const KEY_TYPE_COMPOSITE: u8 = 0x02;
@@ -158,39 +159,26 @@ pub fn parentOrCwd(path: []const u8) []const u8 {
 
 pub const PermsError = error{InsecureKeyFilePermissions};
 
-pub fn checkKeyPermissions(
-    io: std.Io,
-    path: []const u8,
-    allow_insecure: bool,
-) !u32 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
-    defer file.close(io);
-    const stat = try file.stat(io);
-    const mode = fileMode(stat);
+pub fn checkModePermissions(mode: u32, allow_insecure: bool) PermsError!void {
     if (!allow_insecure and (mode & 0o077) != 0) return error.InsecureKeyFilePermissions;
-    return mode;
 }
 
-pub const ReadCheckedResult = struct { bytes: []u8, mode: u32 };
+const MAX_KEY_FILE_READ_LEN: usize = 64 * 1024;
 
-pub fn readKeyFileChecked(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    path: []const u8,
-    allow_insecure: bool,
-) !ReadCheckedResult {
+pub const KeyFile = struct { key: ParsedKeyFile, mode: u32 };
+
+pub fn readKeyFile(io: std.Io, path: []const u8) !KeyFile {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
     defer file.close(io);
-    const stat = try file.stat(io);
-    const mode = fileMode(stat);
-    if (!allow_insecure and (mode & 0o077) != 0) return error.InsecureKeyFilePermissions;
-    const size: usize = @intCast(stat.size);
-    const bytes = try gpa.alloc(u8, size);
-    errdefer gpa.free(bytes);
-    var read_buf: [4096]u8 = undefined;
-    var fr = file.reader(io, &read_buf);
-    try fr.interface.readSliceAll(bytes);
-    return .{ .bytes = bytes, .mode = mode };
+    const mode = fileMode(try file.stat(io));
+
+    var contents: [MAX_KEY_FILE_READ_LEN + 1]u8 = undefined;
+    defer std.crypto.secureZero(u8, &contents);
+    var reader = file.reader(io, &.{});
+    const len = reader.interface.readSliceShort(&contents) catch return reader.err orelse error.ReadFailed;
+    if (len > MAX_KEY_FILE_READ_LEN) return error.UnrecognisedKeyFile;
+
+    return .{ .key = try parseKeyFile(contents[0..len]), .mode = mode };
 }
 
 fn fileMode(stat: std.Io.File.Stat) u32 {
@@ -202,14 +190,14 @@ pub fn writeKeyFileDurable(
     io: std.Io,
     path: []const u8,
     bytes: []const u8,
-    mode: ?u32,
+    mode: u32,
     replace: bool,
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, parentOrCwd(path), .{});
     defer dir.close(io);
 
-    const perms: std.Io.File.Permissions = if (mode) |m|
-        .fromMode(@intCast(m))
+    const perms: std.Io.File.Permissions = if (comptime @hasDecl(std.Io.File.Permissions, "fromMode"))
+        .fromMode(@intCast(mode))
     else
         .default_file;
 
@@ -224,8 +212,7 @@ pub fn writeKeyFileDurable(
     var w = atomic.file.writer(io, &buf);
     try w.interface.writeAll(bytes);
     try w.interface.flush();
-    try atomic.file.sync(io);
-    if (replace) try atomic.replace(io) else try atomic.link(io);
+    try io_mod.commitAtomic(io, &atomic, replace);
 }
 
 test "parse raw EK" {

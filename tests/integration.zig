@@ -693,3 +693,22 @@ test "device key cannot decrypt" {
     defer gpa.free(out);
     try testing.expectError(error.KeyfileIsEk, pipeline.runDecrypt(gpa, testing.io, empty_env, decryptKeyfileArgs(dev, ct, out)));
 }
+
+test "decrypt rejects conflicting key_file and password" {
+    const args: cli.DecryptArgs = .{ .key_file = "rec.key", .password = true };
+    try testing.expectError(error.KeyfilePasswordConflict, pipeline.runDecrypt(testing.allocator, testing.io, empty_env, args));
+}
+
+test "oversized key file is rejected" {
+    const gpa = testing.allocator;
+    var fix = try TmpFixture.init(gpa);
+    defer fix.deinit(gpa);
+
+    const hex_seed_file = std.fmt.bytesToHex([_]u8{key_mod.KEY_TYPE_DK_SEED} ++ @as(crypto.DecapsulationSeed, @splat(7)), .lower);
+    const padding: [64 * 1024]u8 = @splat(' ');
+    try fix.writeFile("huge.key", &(hex_seed_file ++ padding));
+
+    const path = try fix.path(gpa, "huge.key");
+    defer gpa.free(path);
+    try testing.expectError(error.UnrecognisedKeyFile, key_mod.readKeyFile(testing.io, path));
+}

@@ -1,14 +1,10 @@
 const std = @import("std");
-const Io = std.Io;
 
 const lib = @import("asymcrypt");
 
 pub fn main(init: std.process.Init) u8 {
     return realMain(init) catch |err| {
-        var buf: [256]u8 = undefined;
-        var w = Io.File.stderr().writer(init.io, &buf);
-        w.interface.print("asymcrypt: {s}\n", .{@errorName(err)}) catch {};
-        w.interface.flush() catch {};
+        std.debug.print("asymcrypt: {s}\n", .{lib.errors.describe(err)});
         return 1;
     };
 }
@@ -19,18 +15,15 @@ fn realMain(init: std.process.Init) !u8 {
     _ = iter.next();
 
     const cmd = lib.cli.parseFromIterator(init.gpa, &iter) catch |err| {
-        var buf: [256]u8 = undefined;
-        var w = Io.File.stderr().writer(init.io, &buf);
-        w.interface.print("asymcrypt: {s}\n", .{@errorName(err)}) catch {};
-        w.interface.print(
+        std.debug.print(
+            \\asymcrypt: {s}
             \\
             \\Usage:
             \\  asymcrypt init -o DEVICE [-r RECOVERY] [--password] [--hex] [--argon2-mem N] [--argon2-iters N] [--argon2-lanes N]
             \\  asymcrypt encrypt -k KEY [-i IN] [-o OUT] [--chunk-size N] [--force] [--insecure-perms]
             \\  asymcrypt decrypt (-k RECOVERY | --password) [-i IN] [-o OUT] [--force] [--insecure-perms]
             \\
-        , .{}) catch {};
-        w.interface.flush() catch {};
+        , .{lib.errors.describe(err)});
         return 1;
     };
 
